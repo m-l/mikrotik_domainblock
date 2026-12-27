@@ -283,18 +283,27 @@ each time and has to rebuild from scratch. The ban cache fixes this.
 Linux box (`ban-cache.txt` in the script dir). The cache is the source of truth
 and outlives both the router and the script:
 
-- **Restore** — re-adds any cached IP that isn't currently on the router's banned
-  list, with a **fresh** `ban_timeout` and its original matched-PTR comment. This
-  refills the router after a reboot. Restore is **blind** — it trusts the cache
-  and does not re-run the PTR lookup, so it's fast.
+- **Restore** — runs **only if the router has rebooted since the cache was last
+  written** (router uptime is shorter than the cache file's age). It re-adds each
+  cached IP that isn't on the router's banned list **and whose ban hasn't run
+  out yet**, with the time it had **left** (not a fresh `ban_timeout`) and its
+  original matched-PTR comment. Restore is **blind** — it trusts the cache and
+  does not re-run the PTR lookup, so it's fast. If the router's uptime can't be
+  read it falls back to "restore when the banned list is empty".
 - **Persist** — rewrites the cache from the router's current banned list
-  (atomic temp-file + rename). New bans are captured; IPs you manually unban drop
-  out of the cache on the next persist.
+  (atomic temp-file + rename), recording each entry's expiry. New bans are
+  captured; bans that expired or that you removed by hand drop out of the cache
+  on the next persist, and are **not** brought back.
+
+Cache lines are `ip<TAB>comment<TAB>expiry` (an epoch time, or `never` for a ban
+with no timeout). Older two-column lines have no expiry and are never restored;
+the first refresh after upgrading rewrites the file in the new format.
 
 **Ordering matters and is handled for you:** restore runs **before** the ban
 pass, persist runs **after**. So a reboot-emptied router is refilled from cache
 *before* the persist step reads the list — the cache is never overwritten with a
-momentarily-empty post-reboot list.
+momentarily-empty post-reboot list. A restore only ever happens after a router
+reboot, so bans that expire, or that you remove by hand, stay gone.
 
 **Throttled by a run counter** in `/tmp` so the cache work only happens every
 Nth run (default 60 runs = 30 min), not every 30s. Because `/tmp` is cleared on a
@@ -326,9 +335,11 @@ Config keys (see section 2). To test:
 DOMAINBLOCK_DEBUG=1 ruby /opt/mikrotik_blockdomain/domainblock.rb   # look for "ban-cache: ..." lines
 cat /opt/mikrotik_blockdomain/ban-cache.txt                          # mirrors domainblock-banned
 
-# simulate a router reboot (clear bans), then restore:
+# simulate a router reboot (clear bans, and make the cache look older than the router's uptime), then restore:
 # on the router:  /ip firewall address-list remove [find list=domainblock-banned]
-DOMAINBLOCK_DEBUG=1 ruby /opt/mikrotik_blockdomain/domainblock.rb    # -> "ban-cache: restored N IP(s) from cache"
+touch -d "10 years ago" /opt/mikrotik_blockdomain/ban-cache.txt
+DOMAINBLOCK_DEBUG=1 ruby /opt/mikrotik_blockdomain/domainblock.rb    # -> "ban-cache: router rebooted; restored N IP(s) from cache"
+# (clearing the list WITHOUT the touch is treated as a deliberate unban and is not restored)
 ```
 
 > ### ⚠️ systemd hardening must allow the cache + counter writes

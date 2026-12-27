@@ -432,14 +432,19 @@ end
 # BanCache — persist banned IPs across router reboots (dynamic address-list
 # entries are wiped on restart) and across script/service restarts.
 #
-#   restore(api): re-add cached IPs that aren't currently on the router's
-#                 banned list, with a FRESH ban_timeout and their cached PTR
-#                 comment. Blind — no PTR re-check. Runs BEFORE the ban pass so
-#                 a reboot-emptied router is refilled before persist reads it.
-#   persist(api): rewrite the cache from the router's current banned list.
-#                 Atomic (temp + rename). Manual unbans propagate out here.
+#   restore(api): ONLY if the router has rebooted since the cache was last
+#                 written, re-add cached IPs that are still within their ban
+#                 (cached expiry in the future), with the REMAINING time and
+#                 their cached comment. Blind — no PTR re-check. Runs BEFORE
+#                 the ban pass so a reboot-emptied router is refilled first.
+#                 Without a reboot nothing is restored, so bans that expired or
+#                 that you removed by hand stay gone.
+#   persist(api): rewrite the cache from the router's current banned list,
+#                 recording each entry's expiry. Atomic (temp + rename).
 #
-# Cache line format:  <ip>\t<comment>
+# Cache line format:  <ip>\t<comment>\t<expires-epoch|never>
+# Legacy two-column lines (<ip>\t<comment>, no expiry) are never restored; the
+# next persist rewrites the file in the new format.
 # ============================================================================
 module BanCache
   # Returns true if this run should refresh (restore+persist). Throttled by a
@@ -456,12 +461,41 @@ module BanCache
     (n % every).zero?
   end
 
+  # RouterOS duration ("1w1d13h52m12s", "1d13:52:12", "00:10:00") -> seconds.
+  # nil if it can't be parsed.
+  def self.parse_duration(str)
+    str = str.to_s.strip
+    return nil if str.empty?
+    if (m = str.match(/\A(?:(\d+)w)?(?:(\d+)d)?(\d+):(\d+):(\d+)\z/))
+      w, d, h, mi, se = m.captures.map(&:to_i)
+    elsif (m = str.match(/\A(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\z/)) && !m[0].empty?
+      w, d, h, mi, se = m.captures.map(&:to_i)
+    else
+      return nil
+    end
+    ((w * 7 + d) * 24 + h) * 3600 + mi * 60 + se
+  end
+
+  def self.router_uptime(api)
+    r = api.talk(["/system/resource/print", "=.proplist=uptime"]).first
+    parse_duration(r && r["uptime"])
+  rescue RouterOS::Error
+    nil
+  end
+
+  # {ip => [comment, expiry]}; expiry is an epoch Integer, :never, or nil for a
+  # legacy line that carries none.
   def self.read_cache(path)
     return {} unless File.exist?(path)
     File.readlines(path).each_with_object({}) do |line, h|
-      ip, comment = line.chomp.split("\t", 2)
+      ip, comment, exp = line.chomp.split("\t", 3)
       next if ip.nil? || ip.strip.empty?
-      h[ip.strip] = (comment || "")
+      expiry = case exp.to_s.strip
+               when ""      then nil
+               when "never" then :never
+               else exp.to_i
+               end
+      h[ip.strip] = [(comment || ""), expiry]
     end
   rescue SystemCallError
     {}
@@ -470,7 +504,7 @@ module BanCache
   def self.write_cache(path, entries)
     tmp = "#{path}.tmp.#{Process.pid}"
     File.open(tmp, "w") do |f|
-      entries.each { |ip, comment| f.puts("#{ip}\t#{comment}") }
+      entries.each { |ip, comment, expiry| f.puts("#{ip}\t#{comment}\t#{expiry}") }
     end
     File.rename(tmp, path)   # atomic on same filesystem
   rescue SystemCallError => e
@@ -478,40 +512,67 @@ module BanCache
     raise e
   end
 
-  # Refill the router from cache. Only adds IPs not already banned.
+  # Has the router rebooted since the cache file was last written? Compares the
+  # router's uptime with the cache's age. If uptime can't be read, fall back to
+  # "the banned list is empty", which is what a reboot leaves behind.
+  def self.rebooted_since_persist?(api, cache_file, banned_count)
+    uptime = router_uptime(api)
+    return uptime < (Time.now - File.mtime(cache_file)) unless uptime.nil?
+    banned_count.zero?
+  rescue SystemCallError
+    true
+  end
+
+  # Refill the router after a reboot. Skips entries whose ban has run out and
+  # legacy lines with no expiry; adds each remaining IP with the time it had left.
   def self.restore(api, banned_list:, timeout:, cache_file:, logger:)
     cached = read_cache(cache_file)
     return if cached.empty?
 
     banned = api.talk(["/ip/firewall/address-list/print",
                        "?list=#{banned_list}", "=.proplist=address"])
+    unless rebooted_since_persist?(api, cache_file, banned.size)
+      logger.debug "ban-cache: router has not rebooted since last persist; nothing to restore"
+      return
+    end
     already = banned.map { |e| e["address"] }.compact.to_set
 
-    restored = 0
-    cached.each do |ip, comment|
+    restored = skipped = 0
+    now = Time.now.to_i
+    cached.each do |ip, (comment, expiry)|
       next if already.include?(ip)
+      if expiry.nil? || (expiry != :never && expiry <= now)
+        skipped += 1
+        next
+      end
+      args = ["/ip/firewall/address-list/add",
+              "=list=#{banned_list}", "=address=#{ip}",
+              "=comment=#{comment.empty? ? "domainblock: restored from cache" : comment}"]
+      args << "=timeout=#{expiry - now}s" unless expiry == :never
       begin
-        api.talk(["/ip/firewall/address-list/add",
-                  "=list=#{banned_list}", "=address=#{ip}",
-                  "=timeout=#{timeout}",
-                  "=comment=#{comment.empty? ? "domainblock: restored from cache" : comment}"])
+        api.talk(args)
         restored += 1
       rescue RouterOS::Error => e
         logger.debug "ban-cache: restore #{ip} skipped: #{e.message}"
       end
     end
-    logger.info "ban-cache: restored #{restored} IP(s) from cache" if restored.positive?
+    logger.info "ban-cache: router rebooted; restored #{restored} IP(s) from cache" \
+                "#{skipped.positive? ? ", skipped #{skipped} expired/legacy" : ''}"
   end
 
   # Rewrite the cache to mirror the router's current banned list.
   def self.persist(api, banned_list:, cache_file:, logger:)
     banned = api.talk(["/ip/firewall/address-list/print",
                        "?list=#{banned_list}",
-                       "=.proplist=address,comment"])
+                       "=.proplist=address,comment,timeout"])
+    now = Time.now.to_i
     entries = banned.filter_map do |e|
       ip = e["address"]
       next if ip.nil? || ip.strip.empty?
-      [ip.strip, (e["comment"] || "").tr("\t\n", "  ")]
+      remaining = parse_duration(e["timeout"])
+      expiry = e["timeout"].to_s.strip.empty? ? "never" : (remaining && now + remaining)
+      next if expiry.nil?   # unparseable timeout: leave it out rather than guess
+      [ip.strip, (e["comment"] || "").tr("\t\n", "  "), expiry]
     end
     write_cache(cache_file, entries)
     logger.debug "ban-cache: persisted #{entries.size} IP(s) to #{cache_file}"
