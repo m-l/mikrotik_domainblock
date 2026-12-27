@@ -365,6 +365,59 @@ DOMAINBLOCK_DEBUG=1 ruby /opt/domainblock/domainblock.rb    # -> "ban-cache: res
 
 ---
 
+## 1g. Sliding ban expiry (bans that outlast the attack)
+
+A ban normally lapses `ban_timeout` (default 10 days) after it was set, even if
+the address is still hammering you. With sliding expiry, **every packet from a
+banned IP restarts that clock**, so a ban only runs out once the attacker has
+been quiet for a full `ban_timeout`.
+
+**How it works:** two tiny passthrough rules sit directly above the drop rules
+and record each banned source IP into a short-lived list, `domainblock-hit`.
+On every run the script looks at that list and resets the ban timeout of any
+banned IP found in it back to the full `ban_timeout`. Nothing else changes: the
+rules never block anything themselves.
+
+Add them (plain, then `move` by number — same procedure as 1d):
+
+```
+/ip firewall filter add chain=input action=add-src-to-address-list address-list=domainblock-hit address-list-timeout=15m src-address-list=domainblock-banned in-interface-list=WAN comment="domainblock-hit: record banned IP still knocking (input)"
+/ip firewall filter add chain=forward action=add-src-to-address-list address-list=domainblock-hit address-list-timeout=15m src-address-list=domainblock-banned in-interface-list=WAN comment="domainblock-hit: record banned IP still knocking (forward)"
+```
+
+Placement:
+
+- **Input chain:** immediately above the `#domainblock: drop matched IPs (input)`
+  rule and **below the three VPN-accepts**, so legitimate VPN/Winbox traffic
+  from a banned address does not keep its ban alive.
+- **Forward chain:** immediately above the `#domainblock: drop matched IPs (forward)` rule.
+
+> **Do not put `#domainblock` in these two comments.** The watched-ports logic
+> finds the forward queue rule by `chain=forward` + `add-src-to-address-list` +
+> a comment containing `#domainblock`, and rewrites its `dst-port`. A recorder
+> rule tagged the same way would be mistaken for it. The `domainblock-hit:`
+> prefix above is deliberately different.
+
+**What `ban_timeout` means now:** with `ban_extend: true` (the default) it is the
+*quiet period* needed before a ban lapses: the ban ends `ban_timeout` after the
+last packet (plus up to the 15 minutes the hit stays in the list). Want bans to
+end after one quiet day? Set `ban_timeout: 1d`. Want them to last at least ten
+days from the last hit? Leave it at `10d`.
+
+Without the two rules the hit list stays empty and the script behaves exactly as
+before. `ban_extend: false` switches the feature off. Check that it works:
+
+```
+/ip firewall address-list print where list=domainblock-hit
+/ip firewall filter print stats where comment~"domainblock-hit"
+```
+
+The log shows `N extended` on the "Run complete" line (per-IP detail at debug
+level). Note the ban cache restores entries with a fresh `ban_timeout` after a
+router reboot, which is consistent with this.
+
+---
+
 ## 2. Linux box setup
 
 No dependencies — stock Ruby 3.x has everything (socket, resolv, yaml, openssl).
@@ -391,7 +444,9 @@ Edit `config.yml` — set `router_host`, `router_pass` (and for API-SSL:
 
 ```yaml
 # --- ban length ---
-ban_timeout: 10d                # how long a ban lasts; default 10 days
+ban_timeout: 10d                # quiet time before a ban lapses; default 10 days
+ban_extend: true                # sliding expiry: hits from banned IPs restart the clock (see 1g)
+hit_list: domainblock-hit       # list the hit-recorder rules write to
 
 # --- watched-ports auto-management (forward queue rule dst-port sync) ---
 watched_ports_manage: true      # default true; set false to leave the rule alone
@@ -446,6 +501,13 @@ a home directory — see the /opt note above.
 ---
 
 ## 3. Testing the pipeline end-to-end
+
+> **Faster than everything below:** `ruby domainblock.rb --examine 8.8.8.8` does
+> a real PTR + ASN lookup, tells you whether it matches your current patterns,
+> and offers to ban it right there — no manually queuing an IP on the router
+> and cleaning up afterward. See **Checking a single address** in section 4.
+> The manual walkthrough below is still worth doing once, to confirm the whole
+> pipeline (router queue -> script -> router ban) actually works end to end.
 
 > **Gotcha:** don't test with `8.8.8.8` and pattern `*.dns.google`. `8.8.8.8`
 > reverse-resolves to the **bare** `dns.google` (no leading label), and `*`
@@ -511,6 +573,41 @@ journalctl -u domainblock.service -f
 ---
 
 ## 4. Managing / operating
+
+### Checking a single address: `--examine`
+
+```
+ruby domainblock.rb --examine 185.213.175.37
+```
+
+Runs the exact same PTR + ASN lookup and pattern-matching the normal ban pass
+uses, against one address, and prints the verdict:
+
+```
+Examining 185.213.175.37
+------------------------------------------------------------
+PTR:              (none)
+PTR match:        no
+ASN:              AS41608 NextGenWebs-NL - NextGenWebs, S.L., ES
+ASN match:        YES — NextGenWebs-NL - NextGenWebs, S.L., ES
+------------------------------------------------------------
+Currently banned: no
+Verdict:          WOULD be banned (ASN AS41608 NextGenWebs-NL - NextGenWebs, S.L., ES)
+Ban 185.213.175.37 now? [y/N]:
+```
+
+If it matches and isn't already banned, it asks before actually banning —
+answer `y` to add it to `domainblock-banned` right then, with the same comment
+format and `ban_timeout` the normal pass would use. Add `-y`/`--yes` to skip
+the prompt (e.g. for scripting: `ruby domainblock.rb --examine 1.2.3.4 --yes`).
+An address already on `domainblock-banned` is reported and left alone —
+`--examine` never re-bans or refreshes an existing entry. A no-match address
+exits cleanly (status 0) with no prompt; nothing is queued, logged, or changed.
+
+This needs a live router connection (same as every other run) but never
+touches `domainblock-check`, the ban cache, `seen.csv`, or the watched-ports
+logic — it's a self-contained side path that exits right after, so it's safe
+to run anytime, including while the timer is also running.
 
 **Add / remove a block pattern:** edit `domainblock-patterns.txt`, one glob per
 line. No restart needed — the next run picks it up.
