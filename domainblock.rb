@@ -22,6 +22,7 @@ require "ipaddr"
 require "set"
 require "openssl"
 require "timeout"
+require "optparse"
 
 # Flush logs immediately. Under systemd, stdout/stderr are pipes (block-buffered
 # by default), so without this the tail of each run — watched-ports and
@@ -29,6 +30,25 @@ require "timeout"
 # exits, making a working run look like it stopped after "Run complete".
 $stdout.sync = true
 $stderr.sync = true
+
+# ============================================================================
+# CLI options — everything else about this script is driven by config.yml and
+# env vars (DOMAINBLOCK_DEBUG, DOMAINBLOCK_DRYRUN, ...), matching the rest of
+# the project's conventions. --examine is the one thing that's inherently a
+# one-off command with an argument, so it gets an actual CLI flag instead.
+# ============================================================================
+OPTIONS = { yes: false }
+OptionParser.new do |opts|
+  opts.banner = "Usage: domainblock.rb [--examine ADDRESS [--yes]]\n" \
+                "With no options, runs the normal check-list -> ban pass."
+  opts.on("--examine ADDRESS", "Look up one IP against the current patterns " \
+          "(PTR + ASN if enabled), show the verdict, and offer to ban it if it matches.") do |addr|
+    OPTIONS[:examine] = addr
+  end
+  opts.on("-y", "--yes", "With --examine: ban without the interactive confirmation prompt.") do
+    OPTIONS[:yes] = true
+  end
+end.parse!
 
 # ============================================================================
 # Minimal RouterOS API client (pure stdlib)
@@ -270,6 +290,15 @@ BANNED_LIST = config.fetch("banned_list", "domainblock-banned")
 BAN_TIMEOUT = config.fetch("ban_timeout", "10d")   # ban length; default 10 days
 DNS_TIMEOUT = config.fetch("dns_timeout", 3).to_i
 
+# Sliding ban expiry. Two small passthrough firewall rules (see README) record
+# every packet from an already-banned IP into HIT_LIST just before the drop
+# rule. Each run, any banned IP found in HIT_LIST gets its ban timeout reset to
+# BAN_TIMEOUT, so a ban only runs out after the attacker has been quiet for a
+# full ban_timeout. Without the hit-recorder rules HIT_LIST stays empty and
+# nothing changes: bans simply expire BAN_TIMEOUT after they were set.
+BAN_EXTEND = config.fetch("ban_extend", true)
+HIT_LIST   = config.fetch("hit_list", "domainblock-hit")
+
 # ASN / datacenter check: a second, independent signal alongside PTR matching.
 # Looks up each unmatched candidate's Autonomous System via Team Cymru's
 # whois-over-DNS service (asn.cymru.com) — plain DNS TXT queries, the same
@@ -490,6 +519,116 @@ module BanCache
 end
 
 # ============================================================================
+# Sliding ban expiry — extend the ban of every banned IP that is still hitting
+# the router. The hit-recorder firewall rules add such IPs to HIT_LIST (a short
+# lived dynamic list); we reset their ban timeout to the full ban_timeout.
+# Returns the number of bans extended. Idempotent, and a no-op while nobody
+# banned is knocking.
+# ============================================================================
+def extend_active_bans(api, banned_list:, hit_list:, timeout:, logger:)
+  hits = api.talk(["/ip/firewall/address-list/print",
+                   "?list=#{hit_list}", "=.proplist=address"])
+  return 0 if hits.empty?
+
+  hit_ips = Set.new(hits.map { |e| e["address"] }.compact)
+  entries = api.talk(["/ip/firewall/address-list/print",
+                      "?list=#{banned_list}", "=.proplist=.id,address"])
+  extended = 0
+  entries.each do |e|
+    next unless hit_ips.include?(e["address"])
+    begin
+      api.talk(["/ip/firewall/address-list/set",
+                "=.id=#{e['.id']}", "=timeout=#{timeout}"])
+      extended += 1
+      logger.debug "EXTENDED #{e['address']} (still hitting while banned)"
+    rescue RouterOS::Error => err
+      logger.warn "Failed to extend ban of #{e['address']}: #{err.message}"
+    end
+  end
+  extended
+end
+
+# ============================================================================
+# --examine ADDRESS — ad-hoc lookup + verdict for one IP, run via the router
+# connection Main already opens. Never touches the check_list queue, ban
+# cache, or watched-ports logic; it's a separate, self-contained path that
+# exits right after. Plain `puts` output (not the timestamped logger) since
+# this is meant to be read directly at a terminal, not parsed from a log.
+# ============================================================================
+def examine_address(ip, api:, patterns:, asn_patterns:, banned_list:, ban_timeout:,
+                     dns_timeout:, asn_check:, skip_confirm:)
+  begin
+    IPAddr.new(ip)
+  rescue IPAddr::Error
+    puts "#{ip} is not a valid IP address."
+    return 1
+  end
+
+  puts "Examining #{ip}"
+  puts "-" * 60
+
+  names = reverse_lookup(ip, dns_timeout)
+  puts "PTR:              #{names.empty? ? '(none)' : names.join(', ')}"
+
+  ptr_match = names.find { |n| hostname_matches?(n, patterns) }
+  puts "PTR match:        #{ptr_match ? "YES — #{ptr_match}" : 'no'}"
+
+  asn_info  = nil
+  asn_match = false
+  if asn_check
+    asn_info = asn_lookup(ip, dns_timeout)
+    if asn_info
+      puts "ASN:              AS#{asn_info[:asn]} #{asn_info[:name]}"
+      asn_match = asn_name_matches?(asn_info[:name], asn_patterns)
+      puts "ASN match:        #{asn_match ? "YES — #{asn_info[:name]}" : 'no'}"
+    else
+      puts "ASN:              (lookup failed or no data)"
+    end
+  else
+    puts "ASN:              (asn_check is off in config.yml — skipped)"
+  end
+
+  existing = api.talk(["/ip/firewall/address-list/print",
+                       "?list=#{banned_list}", "?address=#{ip}",
+                       "=.proplist=comment,timeout"])
+  puts "-" * 60
+  if existing.any?
+    puts "Currently banned: YES (#{existing.first['comment']}, expires in #{existing.first['timeout']})"
+    puts "Already on #{banned_list} — nothing to do."
+    return 0
+  end
+  puts "Currently banned: no"
+
+  reason = ptr_match ? "PTR #{ptr_match}" : (asn_match ? "ASN AS#{asn_info[:asn]} #{asn_info[:name]}" : nil)
+
+  unless reason
+    puts "Verdict:          would NOT be banned — no pattern match."
+    return 0
+  end
+
+  puts "Verdict:          WOULD be banned (#{reason})"
+
+  proceed = skip_confirm
+  unless proceed
+    print "Ban #{ip} now? [y/N]: "
+    answer = $stdin.gets
+    proceed = !!(answer && answer.strip.downcase.start_with?("y"))
+  end
+
+  unless proceed
+    puts "Not banning (pass -y/--yes to skip this prompt)."
+    return 0
+  end
+
+  comment = "domainblock: #{reason} @#{Time.now.strftime('%Y-%m-%dT%H:%M:%S')} (via --examine)"
+  api.talk(["/ip/firewall/address-list/add",
+            "=list=#{banned_list}", "=address=#{ip}",
+            "=timeout=#{ban_timeout}", "=comment=#{comment}"])
+  puts "Banned #{ip} (#{reason})"
+  0
+end
+
+# ============================================================================
 # Main
 # ============================================================================
 patterns = load_patterns(PATTERNS_PATH, logger)
@@ -498,7 +637,7 @@ logger.info "Loaded #{patterns.size} pattern(s) from #{PATTERNS_PATH}"
 asn_patterns = ASN_CHECK ? load_patterns(ASN_PATTERNS_PATH, logger, label: "ASN patterns") : []
 logger.info "Loaded #{asn_patterns.size} ASN pattern(s) from #{ASN_PATTERNS_PATH}" if ASN_CHECK
 
-exit 0 if patterns.empty? && asn_patterns.empty?
+exit 0 if patterns.empty? && asn_patterns.empty? && OPTIONS[:examine].nil?
 
 begin
   api = RouterOS.new(host: ROUTER_HOST, port: ROUTER_PORT, user: ROUTER_USER,
@@ -506,6 +645,17 @@ begin
 rescue StandardError => e
   logger.error "Cannot connect to RouterOS #{ROUTER_HOST}:#{ROUTER_PORT} -> #{e.class}: #{e.message}"
   exit 1
+end
+
+if OPTIONS[:examine]
+  begin
+    status = examine_address(OPTIONS[:examine], api: api, patterns: patterns, asn_patterns: asn_patterns,
+                              banned_list: BANNED_LIST, ban_timeout: BAN_TIMEOUT, dns_timeout: DNS_TIMEOUT,
+                              asn_check: ASN_CHECK, skip_confirm: OPTIONS[:yes])
+    exit status
+  ensure
+    api.close
+  end
 end
 
 begin
@@ -584,7 +734,18 @@ begin
     end
   end
 
-  logger.info "Run complete: #{banned_now} new ban(s)"
+  extended_now = 0
+  if BAN_EXTEND
+    begin
+      extended_now = extend_active_bans(api, banned_list: BANNED_LIST, hit_list: HIT_LIST,
+                                        timeout: BAN_TIMEOUT, logger: logger)
+    rescue RouterOS::Error => e
+      logger.warn "ban-extend: #{e.message}"
+    end
+  end
+
+  logger.info "Run complete: #{banned_now} new ban(s)" \
+              "#{extended_now.positive? ? ", #{extended_now} extended" : ''}"
 
   # Keep the forward/DSTNAT queue rule's dst-port list in sync with tagged NAT.
   if WATCHED_MANAGE

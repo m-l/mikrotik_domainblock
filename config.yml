@@ -10,7 +10,13 @@ check_list: domainblock-check      # queue list the firewall rules populate
 banned_list: domainblock-banned    # list the drop rules block
 
 # ── Ban behaviour ──────────────────────────────────────────────────
-ban_timeout: 10d                   # how long a ban lasts; default 10 days
+ban_timeout: 10d                   # quiet time before a ban lapses; default 10 days.
+                                   # With ban_extend on, every hit from a banned IP
+                                   # restarts this clock, so it only runs out after
+                                   # the attacker has been silent for this long
+ban_extend: true                   # sliding expiry (needs the hit-recorder rules, see
+                                   # README); harmless no-op if those rules are absent
+hit_list: domainblock-hit          # list those rules write banned-IP hits into
 dns_timeout: 3                     # seconds per reverse-DNS / ASN lookup
 
 # ── ASN / datacenter check (second signal, alongside PTR patterns) ───
